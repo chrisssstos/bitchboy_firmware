@@ -29,6 +29,20 @@ send MIDI *to* it, so pads work but LEDs don't follow Resolume/Ableton. Download
 plug in the BitchBoy and double-click the file. It switches only BitchBoys still
 on the old driver, once per unit per PC. Details in [FLASHING.md](FLASHING.md#windows-11-leds--midi-feedback-not-working).
 
+## Hidden controls on the 3x3 grid
+
+![3x3 grid: Up, Down, Left, Right on the edges, A top-right, B bottom-right](docs/3x3-grid-layout.png)
+
+**XY pad:** Up, Up, Down, Down, Left, Right, Left, Right, A, B turns the
+trackpad into an XY pad (MIDI CC 12/13, click = CC 14). The grid flashes; the
+same code switches it back.
+
+**LED brightness:** Up, Up, Up, Down, Down, Down, Left, Right, and **keep
+holding Right**. Turn any knob: the whole BitchBoy lights orange and the knob
+sets the brightness (left = dimmest, right = brightest). Let go of Right and
+the 3x3 grid blinks green: saved, and kept when you unplug or update. If you
+don't turn a knob, nothing changes. Knobs send no MIDI while you hold Right.
+
 ## Want to modify the firmware? (developers)
 
 ```bash

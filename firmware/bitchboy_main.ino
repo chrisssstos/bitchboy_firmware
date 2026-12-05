@@ -28,6 +28,12 @@
 #define CAL_NUM_VALUES (NUM_SLIDERS * 2 + NUM_POTS * 3)
 #define CAL_V1_NUM_VALUES (NUM_SLIDERS * 2 + NUM_POTS * 2)
 #define EEPROM_CAL_CHECKSUM_ADDR (EEPROM_CAL_DATA_ADDR + CAL_NUM_VALUES * 2)
+
+// LED brightness (set on the device, see BRIGHT_SEQ). Stored after the
+// calibration block so neither moves.
+#define EEPROM_BRIGHT_MAGIC_ADDR 110
+#define EEPROM_BRIGHT_ADDR       111
+#define EEPROM_BRIGHT_MAGIC     0xB7
 #define CAL_CHECKSUM_SEED 0x5A
 
 // USB Host pin for trackpad (D+ line)
@@ -144,6 +150,8 @@ CD74HC4067 mux(22, 21, 19, 20);
 
 const int sliderMap[NUM_SLIDERS] = {12, 11, 10, 9, 8, 7, 6, 5, 1, 2, 3, 4};
 const int potMap[NUM_POTS] = {2, 4, 6, 8, 1, 3, 5, 7};
+static_assert(EEPROM_BRIGHT_MAGIC_ADDR > EEPROM_CAL_CHECKSUM_ADDR, "brightness overlaps calibration");
+static_assert(EEPROM_BRIGHT_ADDR < EEPROM_SIZE, "brightness outside EEPROM");
 
 // Calibration defaults — overridden at boot by per-unit values stored in
 // EEPROM (see loadCalibrationFromEeprom / on-device calibration mode)
@@ -261,16 +269,46 @@ volatile uint8_t pinchState = 0;  // 0=idle, 1=win_press, 2=win_release, 3=mac_p
 volatile unsigned long pinchStateTime = 0;
 
 // Konami-style cheat code on the 3x3 grid (pixel indices).
-// Grid layout (pixel indices):
-//   40 41 42       Up is 41, Left=43, Center=44, Right=45, Down=47
-//   43 44 45       Corners: 40=Select, 42=B, 46=Start, 48=A
-//   46 47 48
-// Sequence: Up Up Down Down Left Right Left Right B A
+// Grid layout as printed on the BitchBoy card (docs/3x3-grid-layout.png):
+//   40 41 42       .   Up    A
+//   43 44 45       Left  .   Right
+//   46 47 48       .   Down  B
+// Top-left (40) and bottom-left (46) are unlabelled.
+// Sequence: Up Up Down Down Left Right Left Right A B
 const int CHEAT_SEQ[] = {41, 41, 47, 47, 43, 45, 43, 45, 42, 48};
 const int CHEAT_SEQ_LEN = sizeof(CHEAT_SEQ) / sizeof(CHEAT_SEQ[0]);
 const unsigned long CHEAT_TIMEOUT_MS = 2000;
 int cheatProgress = 0;
 unsigned long cheatLastInputTime = 0;
+
+// LED brightness. On the 3x3 grid: Up Up Up Down Down Down Left Right, and
+// keep holding Right. Nothing shows yet: only once a knob is turned does
+// every pad light signature orange, and that knob then sets the brightness
+// live (knobs send no CC, host LED updates are held back). Let go of Right to
+// save. Entering the code by accident changes nothing unless a knob is turned.
+// Brightness is applied in showPixels(), not with setBrightness(): every lit
+// LED stays at least 1/255 on, so dim palette colours never go dark.
+// LED_LEVEL_MAX is the brightness every unit has always shipped with and
+// keeps the LEDs inside the USB current budget: never raise it.
+const int BRIGHT_SEQ[] = {41, 41, 41, 47, 47, 47, 43, 45};
+const int BRIGHT_SEQ_LEN = sizeof(BRIGHT_SEQ) / sizeof(BRIGHT_SEQ[0]);
+#define BRIGHT_HOLD_PIXEL  45   // Right: hold it while turning a knob
+#define LED_LEVEL_MAX      50   // = the old setBrightness(50)
+#define LED_LEVEL_MIN      10   // ~20% of max
+#define BRIGHT_PICKUP_CC    4   // a knob must move this far before it takes over
+static_assert(LED_LEVEL_MAX <= 50, "LED level above the USB current budget");
+static_assert(LED_LEVEL_MIN >= 1 && LED_LEVEL_MIN < LED_LEVEL_MAX, "bad LED level range");
+uint8_t ledLevel = LED_LEVEL_MAX;
+int brightProgress = 0;
+unsigned long brightLastInputTime = 0;
+bool brightMode = false;
+uint8_t brightLevelAtEntry = LED_LEVEL_MAX;
+int brightPotStart[NUM_POTS];   // knob CC when the mode started
+int brightActivePot = -1;       // the knob that moved first
+unsigned long brightFlashStart = 0;
+// Orange preview or saved flash on screen: host LED updates wait.
+static bool brightPreviewing() { return (brightMode && brightActivePot >= 0) || brightFlashStart != 0; }
+const unsigned long BRIGHT_FLASH_MS = 450;
 
 // XY pad mode (trackpad sends MIDI CCs instead of HID mouse reports)
 bool xyPadMode = false;
@@ -290,20 +328,20 @@ const int CHEAT_GRID_KEYIDX[9] = {40, 41, 42, 48, 49, 50, 56, 57, 58};
 
 // On-device calibration mode. Entered by holding the entire bottom row of
 // pads (keyIndex 32..39) and, while holding, circling the 3x3 grid corners
-// clockwise twice: Select(40) B(42) A(48) Start(46), repeated. The held-row
+// clockwise twice: top-left(40) A(42) B(48) bottom-left(46), repeated. The held-row
 // interlock makes accidental entry effectively impossible — a stray corner
 // tap can never trigger it on its own.
 // While active: normal MIDI output is suppressed and the mode runs two pages.
 // Page 1 (key test): every pad starts dim red, turns green once pressed and
 // shows white while held, so dead switches (stay red), dead LEDs (stay dark)
 // and stuck keys (stay white) are all visible. When all 49 pads have been
-// pressed it advances on its own; holding B(42) skips ahead if a key is dead.
+// pressed it advances on its own; holding A(42) skips ahead if a key is dead.
 // Page 2 (analog): the user sweeps every slider/pot through its full travel,
-// per-channel LEDs go green once a healthy span has been seen, then A(48)
-// moves on and B(42) cancels.
+// per-channel LEDs go green once a healthy span has been seen, then B(48)
+// moves on and A(42) cancels.
 // Page 3 (centre): the user parks every pot in its centre detent; pots that
 // are near mid-travel show green and get that reading stored as their CC 64
-// point. A(48) saves everything to EEPROM, B(42) cancels.
+// point. B(48) saves everything to EEPROM, A(42) cancels.
 // Defaults compiled into the firmware are only used when EEPROM holds no
 // valid calibration, so one universal .uf2 works on every unit.
 const int CAL_SEQ[] = {40, 42, 48, 46, 40, 42, 48, 46};
@@ -328,8 +366,8 @@ int calMinSlider[NUM_SLIDERS], calMaxSlider[NUM_SLIDERS];
 int calMinPot[NUM_POTS], calMaxPot[NUM_POTS];
 int calCenterPot[NUM_POTS];        // live raw reading on the centre page
 #define CAL_MIN_SPAN 1000          // raw span required to accept a channel
-#define CAL_SAVE_PIXEL 48          // 'A' corner of the 3x3 grid
-#define CAL_CANCEL_PIXEL 42        // 'B' corner of the 3x3 grid
+#define CAL_SAVE_PIXEL 48          // 'B' corner of the 3x3 grid (bottom-right)
+#define CAL_CANCEL_PIXEL 42        // 'A' corner of the 3x3 grid (top-right)
 const int CAL_POT_PIXEL_BASE = 16; // pots shown on row 3 (pixels 16..23)
 
 enum CalPage { CAL_PAGE_KEYTEST, CAL_PAGE_ANALOG, CAL_PAGE_CENTER };
@@ -384,6 +422,9 @@ void setup() {
 
   // Restore persisted xyPadMode
   EEPROM.begin(EEPROM_SIZE);
+  if (EEPROM.read(EEPROM_BRIGHT_MAGIC_ADDR) == EEPROM_BRIGHT_MAGIC) {
+    ledLevel = constrain(EEPROM.read(EEPROM_BRIGHT_ADDR), LED_LEVEL_MIN, LED_LEVEL_MAX);
+  }
   if (EEPROM.read(EEPROM_MAGIC_ADDR) == EEPROM_MAGIC) {
     xyPadMode = EEPROM.read(EEPROM_XYMODE_ADDR) != 0;
   }
@@ -405,7 +446,7 @@ void setup() {
 
   MIDI.begin(MIDI_OUT_CH);
   keypadPixels.begin();
-  keypadPixels.setBrightness(50); // Default brightness
+  // No setBrightness(): showPixels() scales by ledLevel (see BRIGHT_SEQ)
 
   if (!tca8418.begin(TCA8418_ADDR)) {
     Serial.println("TCA8418 keypad not found, check wiring & pullups!");
@@ -429,7 +470,7 @@ void setup() {
   }
 
   keypadPixels.clear();
-  keypadPixels.show();
+  showPixels();
 
   analogReadResolution(12);
 
@@ -530,6 +571,7 @@ void loop() {
 
   updateCheatFlash();
   updateCalFlash();
+  updateBrightFlash();
   maybeCommitEeprom();
 
   // Throttle NeoPixel updates — bit-banging disables interrupts which can
@@ -537,7 +579,7 @@ void loop() {
   static unsigned long lastPixelShow = 0;
   if (currentTime - lastPixelShow >= 8) {  // ~120 Hz max
     lastPixelShow = currentTime;
-    keypadPixels.show();
+    showPixels();
   }
 }
 
@@ -691,6 +733,7 @@ void maybeCommitEeprom() {
   if (!deadline) {
     if (cheatFlashStart != 0) return;                  // flash still running
     if (calFlashStart != 0) return;                    // cal feedback flash running
+    if (brightFlashStart != 0) return;                 // brightness saved flash running
     if (queueReadIdx != queueWriteIdx) return;         // trackpad reports pending
     if (now - lastTrackpadActivity < 50) return;       // recent trackpad traffic
   }
@@ -727,6 +770,148 @@ void updateCheatFlash() {
     if (pixel >= 0) {
       keypadPixels.setPixelColor(pixel, color);
     }
+  }
+}
+
+// ============================================================================
+// LED brightness (see BRIGHT_SEQ)
+// ============================================================================
+
+// Show the LEDs at ledLevel. The pixel buffer keeps full colours; a scaled
+// copy is shown and the full colours put back. Same maths as the old
+// setBrightness(50) at max, except a lit channel never rounds down to 0.
+void showPixels() {
+  static uint8_t full[NUMPIXELS * 3];
+  uint8_t *px = keypadPixels.getPixels();
+  size_t n = (size_t)keypadPixels.numPixels() * 3;
+  if (n > sizeof(full)) n = sizeof(full);
+  memcpy(full, px, n);
+  for (size_t i = 0; i < n; i++) {
+    if (px[i]) {
+      uint8_t v = (uint8_t)((px[i] * (ledLevel + 1)) >> 8);
+      px[i] = v ? v : 1;
+    }
+  }
+  keypadPixels.show();
+  memcpy(px, full, n);
+}
+
+// Put every pad back to the colours the host asked for (as exitCalMode does).
+void restoreAllLeds() {
+  keypadPixels.clear();
+  for (int i = 0; i < NUMPIXELS; i++) {
+    int note = padToNote[i];
+    int pixel = padToPixel[i];
+    if (note >= 0 && pixel >= 0 && velocities[note] > 0) {
+      keypadPixels.setPixelColor(pixel, velocityToColor(velocities[note]));
+    }
+  }
+}
+
+// The 3x3 grid only (CHEAT_GRID_KEYIDX), host colours back.
+void restoreGridLeds() {
+  for (int i = 0; i < 9; i++) {
+    int keyIndex = CHEAT_GRID_KEYIDX[i];
+    int note = padToNote[keyIndex];
+    int pixel = padToPixel[keyIndex];
+    if (pixel < 0) continue;
+    keypadPixels.setPixelColor(pixel, (note >= 0 && velocities[note] > 0) ? velocityToColor(velocities[note]) : 0);
+  }
+}
+
+void setGridLeds(uint32_t color) {
+  for (int i = 0; i < 9; i++) {
+    int pixel = padToPixel[CHEAT_GRID_KEYIDX[i]];
+    if (pixel >= 0) keypadPixels.setPixelColor(pixel, color);
+  }
+}
+
+void setAllLeds(uint32_t color) {
+  for (int i = 0; i < NUMPIXELS; i++) {
+    int pixel = padToPixel[i];
+    if (pixel >= 0) keypadPixels.setPixelColor(pixel, color);
+  }
+}
+
+void processBrightSequence(int pixel) {
+  if (pixel < 40 || pixel > 48) return;
+
+  unsigned long now = millis();
+  if (brightProgress > 0 && now - brightLastInputTime > CHEAT_TIMEOUT_MS) {
+    brightProgress = 0;
+  }
+  brightLastInputTime = now;
+
+  if (pixel == BRIGHT_SEQ[brightProgress]) {
+    brightProgress++;
+    if (brightProgress >= BRIGHT_SEQ_LEN) {
+      brightProgress = 0;
+      enterBrightMode();   // the final Right is being held right now
+    }
+  } else if (pixel == BRIGHT_SEQ[0]) {
+    // A fourth Up keeps the last three: Up Up Up Up Down... still counts
+    brightProgress = (brightProgress == 3) ? 3 : 1;
+  } else {
+    brightProgress = 0;
+  }
+}
+
+void enterBrightMode() {
+  brightMode = true;
+  brightLevelAtEntry = ledLevel;
+  brightActivePot = -1;
+  for (int i = 0; i < NUM_POTS; i++) brightPotStart[i] = previousPotValues[i];
+  brightFlashStart = 0;
+  Serial.print("Brightness armed: turn a knob, let go of Right to save (level ");
+  Serial.print(ledLevel);
+  Serial.println(")");
+}
+
+// Called for every knob reading while Right is held. The knob that first moves
+// BRIGHT_PICKUP_CC takes over, so the level doesn't jump on entry.
+void brightKnob(int channel, int cc) {
+  if (brightPotStart[channel] < 0) brightPotStart[channel] = cc;
+  if (brightActivePot < 0) {
+    if (abs(cc - brightPotStart[channel]) < BRIGHT_PICKUP_CC) return;
+    brightActivePot = channel;
+    setAllLeds(keypadPixels.Color(0xD6, 0x35, 0x00));   // signature orange at the live level = preview
+  }
+  if (channel != brightActivePot) return;
+  ledLevel = LED_LEVEL_MIN + (cc * (LED_LEVEL_MAX - LED_LEVEL_MIN) + 63) / 127;
+}
+
+void exitBrightMode() {
+  brightMode = false;
+  if (brightActivePot >= 0) restoreAllLeds();
+  if (ledLevel == brightLevelAtEntry) {
+    Serial.println("Brightness unchanged");
+    return;
+  }
+  EEPROM.write(EEPROM_BRIGHT_MAGIC_ADDR, EEPROM_BRIGHT_MAGIC);
+  EEPROM.write(EEPROM_BRIGHT_ADDR, ledLevel);
+  pendingEepromSave = true;
+  pendingEepromSaveTime = millis();
+  brightFlashStart = millis();
+  Serial.print("Brightness saved: level ");
+  Serial.println(ledLevel);
+}
+
+// Saved: the 3x3 grid blinks green (the rest already shows the host's
+// colours), then everything is refreshed from the host's colours.
+void updateBrightFlash() {
+  if (brightFlashStart == 0) return;
+  unsigned long elapsed = millis() - brightFlashStart;
+  bool on = elapsed < BRIGHT_FLASH_MS && (elapsed / 75) % 2 == 0;
+  static bool wasOn = false;
+  if (on != wasOn) {
+    if (on) setGridLeds(keypadPixels.Color(0x00, 0xFF, 0x00));
+    else restoreGridLeds();
+    wasOn = on;
+  }
+  if (elapsed >= BRIGHT_FLASH_MS) {
+    brightFlashStart = 0;
+    wasOn = false;
+    restoreAllLeds();   // picks up host updates held back during the flash
   }
 }
 
@@ -1128,6 +1313,7 @@ void handleKeypad() {
         }
         processCheatCode(padToPixel[keyIndex]);
         processCalSequence(padToPixel[keyIndex]);
+        processBrightSequence(padToPixel[keyIndex]);
 
         if (usbDeviceReady()) {
           MIDI.sendNoteOn(midiNote, 127, MIDI_OUT_CH);
@@ -1145,6 +1331,7 @@ void handleKeypad() {
       } else {
         keyHeld[keyIndex] = false;
         if (calMode && padToPixel[keyIndex] == CAL_CANCEL_PIXEL) calSkipHoldStart = 0;
+        if (brightMode && padToPixel[keyIndex] == BRIGHT_HOLD_PIXEL) exitBrightMode();
         if (usbDeviceReady()) {
           MIDI.sendNoteOff(midiNote, 0, MIDI_OUT_CH);
         }
@@ -1328,6 +1515,14 @@ void updatePotValues() {
       if (channel >= 0) {
         int value = readCalibratedPot(channel, previousPotValues[channel]);
 
+        if (brightMode) {
+          // Knob sets brightness; no CC. The value is adopted silently so
+          // letting go of B doesn't send a jump to the host.
+          brightKnob(channel, value);
+          previousPotValues[channel] = value;
+          continue;
+        }
+
         int pDelta = value - previousPotValues[channel];
         int pDeadband = (pDelta * lastPotDirection[channel] >= 0) ? 1 : 2;
         if (previousPotValues[channel] < 0 || abs(pDelta) >= pDeadband) {
@@ -1390,7 +1585,7 @@ void readMIDI() {
 
         if (velocity == FLASHING_VELOCITY) {
           // Flashing LEDs handled in updateFlashingLEDs
-        } else if (!calMode) {  // velocities still tracked; LEDs restored on cal exit
+        } else if (!calMode && !brightPreviewing()) {  // velocities still tracked; LEDs restored on exit
           keypadPixels.setPixelColor(padToPixel[padIndex], color);
         }
       }
@@ -1400,7 +1595,7 @@ void readMIDI() {
       if (padIndex != -1) {
         velocities[midiNote] = 0;
         keysUpdated[padIndex] = true;
-        if (!calMode) {
+        if (!calMode && !brightPreviewing()) {
           keypadPixels.setPixelColor(padToPixel[padIndex], 0);
         }
       }
@@ -1429,7 +1624,7 @@ bool shouldSkipRefresh() {
 }
 
 void updateFlashingLEDs() {
-  if (calMode) return;
+  if (calMode || brightPreviewing()) return;
   for (int i = 0; i < NUMPIXELS; i++) {
     int midiNote = padToNote[i];
     int velocity = velocities[midiNote];
