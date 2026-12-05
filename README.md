@@ -33,6 +33,8 @@ on the old driver, once per unit per PC. Details in [FLASHING.md](FLASHING.md#wi
 
 ![3x3 grid: Up, Down, Left, Right on the edges, A top-right, B bottom-right](docs/3x3-grid-layout.png)
 
+Printable card with both codes: [docs/CHEATCODE.pdf](docs/CHEATCODE.pdf)
+
 **XY pad:** Up, Up, Down, Down, Left, Right, Left, Right, A, B turns the
 trackpad into an XY pad (MIDI CC 12/13, click = CC 14). The grid flashes; the
 same code switches it back.
